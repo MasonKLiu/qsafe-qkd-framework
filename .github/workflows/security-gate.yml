@@ -1,0 +1,45 @@
+name: QSAFE Security Gates & CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  security-gates:
+    name: Security Gates (Race, Fuzz, mlock Fail-Closed, Memory Forensics)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Static Analysis (go vet)
+        run: go vet ./...
+
+      - name: Gate 1 — All E2E & Security Attack Tests (-race)
+        run: go test -v -race -count=1 ./tests/...
+
+      - name: Gate 2 — ETSI 014 API Native Fuzzing (SEC-FUZZ-01)
+        run: go test -fuzz=FuzzQKD014Handlers -fuzztime=30s ./tests/security/...
+
+      - name: Gate 3 — OS RLIMIT_MEMLOCK Quota Fail-Closed (SEC-MEM-01)
+        run: bash -c 'ulimit -l 64 && go test -v -run TestMemLockQuotaFailClosed ./tests/security/...'
+
+      - name: Gate 4 — Build Binary & Live Memory Forensics Canary Scan (SEC-MEM-02)
+        run: |
+          go build -o ./qsafe-platform ./cmd/qsafe-platform
+          python3 tests/security/scripts/mem_forensics_scan.py --target-bin ./qsafe-platform
+
+      - name: Gate 5 — Discrete-Event QKD Network Stress Simulator
+        run: python3 simulator/qkd_network_sim.py --distance-km 25 --microservices 1200 --duration 60

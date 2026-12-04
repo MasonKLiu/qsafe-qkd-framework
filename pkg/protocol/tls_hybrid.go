@@ -3,11 +3,36 @@ package protocol
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 
 	"qsafe/pkg/cryptoagility"
 	"qsafe/pkg/memsec"
+	"qsafe/pkg/mtls"
 )
+
+// ErrCertRevoked is returned during TLS handshake when a client cert is on the local CRL.
+var ErrCertRevoked = errors.New("tls: revoked certificate")
+
+// HybridTLSServerConfigWithCRL constructs a Go 1.26 Hybrid TLS 1.3 mTLS server config
+// that enforces an air-gapped local CRL on EVERY connection and disables TLS Session
+// Tickets so revoked certificates cannot bypass revocation via Session Resumption (SEC-TLS-01).
+func HybridTLSServerConfigWithCRL(serverCert tls.Certificate, clientCAPool *x509.CertPool, crl *mtls.RevocationList) *tls.Config {
+	cfg := HybridTLSServerConfig(serverCert, clientCAPool, true)
+	cfg.SessionTicketsDisabled = true
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if crl == nil {
+			return nil
+		}
+		for _, cert := range cs.PeerCertificates {
+			if crl.IsRevoked(cert) {
+				return fmt.Errorf("%w: cn=%s serial=%s", ErrCertRevoked, cert.Subject.CommonName, cert.SerialNumber.Text(16))
+			}
+		}
+		return nil
+	}
+	return cfg
+}
 
 // HybridTLSConfig constructs a Go 1.26 TLS 1.3 configuration enforcing IETF Hybrid
 // Post-Quantum Key Exchange (X25519MLKEM768 + SecP384r1MLKEM1024) and mutual TLS (mTLS).

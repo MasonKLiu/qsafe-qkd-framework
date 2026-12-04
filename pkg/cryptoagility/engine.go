@@ -68,15 +68,95 @@ type HandshakeResult struct {
 }
 
 // Engine manages the Crypto-Agility Provider Registry, State Machine, Hot-Reload,
-// and CBOM reporting.
+// policy allowlist validation, and CBOM reporting.
 type Engine struct {
-	mu          sync.RWMutex
-	policy      Policy
-	policyPath  string
-	state       AgilityState
-	providers   map[string]KEMProvider
-	events      []StateTransitionEvent
-	lastModTime time.Time
+	mu                  sync.RWMutex
+	policy              Policy
+	policyPath          string
+	state               AgilityState
+	providers           map[string]KEMProvider
+	events              []StateTransitionEvent
+	lastModTime         time.Time
+	degradedSince       time.Time
+	maxDegradedDuration time.Duration
+	tamperAlerts        int
+}
+
+var (
+	// ErrInvalidPolicy is returned when a tampered, non-PQC, or non-compliant policy is rejected.
+	ErrInvalidPolicy = errors.New("cryptoagility: policy rejected by security allowlist (last-known-good preserved)")
+)
+
+var allowedKDFHashes = map[string]bool{
+	"SHA3-256": true,
+	"SHA3-384": true,
+	"SHA-384":  true,
+	"SHA-512":  true,
+}
+
+var allowedClassicKEX = map[string]bool{
+	"X25519": true,
+	"P-384":  true,
+}
+
+var allowedSymmetric = map[string]bool{
+	"AES-256-GCM": true,
+}
+
+// ValidatePolicy enforces the enterprise PQC / CNSA 2.0 allowlist, blocking
+// downgrade attempts to weak/classical-only algorithms (e.g., RSA-1024, SHA1, empty KEM).
+func (e *Engine) ValidatePolicy(p Policy) error {
+	if p.ActiveKEM == "" {
+		return fmt.Errorf("%w: active_kem cannot be empty", ErrInvalidPolicy)
+	}
+	e.mu.RLock()
+	_, activeOK := e.providers[p.ActiveKEM]
+	_, backupOK := e.providers[p.BackupKEM]
+	e.mu.RUnlock()
+	if !activeOK {
+		return fmt.Errorf("%w: unsupported or non-PQC active_kem %q", ErrInvalidPolicy, p.ActiveKEM)
+	}
+	if p.BackupKEM != "" && !backupOK {
+		return fmt.Errorf("%w: unsupported backup_kem %q", ErrInvalidPolicy, p.BackupKEM)
+	}
+	if !allowedKDFHashes[p.KDFHash] {
+		return fmt.Errorf("%w: disallowed KDF hash %q (must be SHA3-256/384 or SHA-384/512)", ErrInvalidPolicy, p.KDFHash)
+	}
+	if !allowedClassicKEX[p.ActiveClassicKEX] {
+		return fmt.Errorf("%w: disallowed classic KEX %q", ErrInvalidPolicy, p.ActiveClassicKEX)
+	}
+	if !allowedSymmetric[p.SymmetricCipher] {
+		return fmt.Errorf("%w: disallowed symmetric cipher %q (must be AES-256-GCM)", ErrInvalidPolicy, p.SymmetricCipher)
+	}
+	if p.QBERAbortThreshold <= 0 || p.QBERAbortThreshold > 0.11 {
+		return fmt.Errorf("%w: qber_abort_threshold %.4f exceeds BB84 0.11 bound", ErrInvalidPolicy, p.QBERAbortThreshold)
+	}
+	return nil
+}
+
+// TamperAlerts returns the count of rejected tampered policy reload attempts.
+func (e *Engine) TamperAlerts() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.tamperAlerts
+}
+
+// SetMaxDegradedDuration configures the SLA threshold for prolonged QKD degradation alerts.
+func (e *Engine) SetMaxDegradedDuration(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.maxDegradedDuration = d
+}
+
+// IsDegradedSLAExceeded reports whether the system has remained in DEGRADED_QKD
+// longer than maxDegradedDuration.
+func (e *Engine) IsDegradedSLAExceeded() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.state != StateDegradedQKD || e.degradedSince.IsZero() || e.maxDegradedDuration <= 0 {
+		return false
+	}
+	return time.Since(e.degradedSince) >= e.maxDegradedDuration
 }
 
 // DefaultPolicy returns a balanced enterprise post-quantum policy.
@@ -140,7 +220,18 @@ func (e *Engine) ReloadPolicyFromFile() error {
 	}
 	var p Policy
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return fmt.Errorf("cryptoagility: invalid policy JSON: %w", err)
+		e.mu.Lock()
+		e.tamperAlerts++
+		e.recordEventLocked(e.state, e.state, e.activeKEMNameLocked(), "SECURITY_ALERT:malformed_policy_json_rejected")
+		e.mu.Unlock()
+		return fmt.Errorf("%w: invalid policy JSON: %v", ErrInvalidPolicy, err)
+	}
+	if err := e.ValidatePolicy(p); err != nil {
+		e.mu.Lock()
+		e.tamperAlerts++
+		e.recordEventLocked(e.state, e.state, e.activeKEMNameLocked(), "SECURITY_ALERT:tampered_policy_rejected:"+err.Error())
+		e.mu.Unlock()
+		return err
 	}
 	e.ApplyPolicy(p, "hot_reload_from_file")
 	e.mu.Lock()
@@ -204,8 +295,12 @@ func (e *Engine) UpdateQKDHealth(qkdHealthy bool, reason string) {
 	prev := e.state
 	if qkdHealthy {
 		e.state = StateOptimal
+		e.degradedSince = time.Time{}
 	} else {
 		e.state = StateDegradedQKD
+		if e.degradedSince.IsZero() {
+			e.degradedSince = time.Now().UTC()
+		}
 	}
 	if prev != e.state {
 		e.recordEventLocked(prev, e.state, e.activeKEMNameLocked(), reason)

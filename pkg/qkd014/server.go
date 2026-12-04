@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"qsafe/pkg/cryptoagility"
 	"qsafe/pkg/kms"
+	"qsafe/pkg/mtls"
 )
 
 // EncKeysRequest matches ETSI GS QKD 014 Section 5.2 Key request format.
@@ -41,7 +44,13 @@ type ErrorResponse struct {
 type Server struct {
 	kme     *kms.KME
 	agility *cryptoagility.Engine
+	crl     *mtls.RevocationList
 	mux     *http.ServeMux
+}
+
+// SetCRL attaches an air-gapped certificate revocation list for defense-in-depth HTTP 403 checks.
+func (s *Server) SetCRL(crl *mtls.RevocationList) {
+	s.crl = crl
 }
 
 // NewServer constructs an ETSI GS QKD 014 HTTP handler backed by a KME.
@@ -74,9 +83,22 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	peerSAEID := parts[0]
 	action := parts[1]
 
-	// Verify mTLS client certificate identity when TLS is active.
+	// Input sanitization (SEC-FUZZ-01): reject non-UTF-8 or overlong SAE identifiers.
+	if peerSAEID == "" || len(peerSAEID) > 128 || !utf8.ValidString(peerSAEID) {
+		writeJSONError(w, http.StatusBadRequest, "invalid SAE_ID format or length")
+		return
+	}
+
+	callerSAE := r.Header.Get("X-Caller-SAE-ID")
+	// Verify mTLS client certificate identity & defense-in-depth CRL check.
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
-		w.Header().Set("X-Authenticated-SAE", r.TLS.PeerCertificates[0].Subject.CommonName)
+		leaf := r.TLS.PeerCertificates[0]
+		if s.crl != nil && s.crl.IsRevoked(leaf) {
+			writeJSONError(w, http.StatusForbidden, "mTLS client certificate has been revoked")
+			return
+		}
+		callerSAE = leaf.Subject.CommonName
+		w.Header().Set("X-Authenticated-SAE", callerSAE)
 		w.Header().Set("X-TLS-KeyExchange", r.TLS.CurveID.String())
 	}
 
@@ -99,19 +121,33 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		}
 		var req EncKeysRequest
 		if r.Body != nil && r.ContentLength != 0 {
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			limited := io.LimitReader(r.Body, 1<<20) // 1 MB hard cap against OOM
+			dec := json.NewDecoder(limited)
+			if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 				writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 				return
 			}
 		}
-		if req.Number <= 0 {
+		if req.Number < 0 || req.Number > 32 {
+			writeJSONError(w, http.StatusBadRequest, "number must be between 1 and 32")
+			return
+		}
+		if req.Number == 0 {
 			req.Number = 1
 		}
-		if req.Size <= 0 {
+		if req.Size < 0 || req.Size > 4096 {
+			writeJSONError(w, http.StatusBadRequest, "size must be between 128 and 4096 bits")
+			return
+		}
+		if req.Size == 0 {
 			req.Size = 256
 		}
-		keys, err := s.kme.GetEncKeys(req.Number, req.Size)
+		keys, err := s.kme.GetEncKeysForSAE(callerSAE, req.Number, req.Size)
 		if err != nil {
+			if errors.Is(err, kms.ErrRateLimited) {
+				writeJSONError(w, http.StatusTooManyRequests, err.Error())
+				return
+			}
 			if errors.Is(err, kms.ErrKeyPoolDepleted) {
 				if s.agility != nil {
 					s.agility.UpdateQKDHealth(false, "kms_pool_critically_depleted")
@@ -130,21 +166,30 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req DecKeysRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		limited := io.LimitReader(r.Body, 1<<20)
+		if err := json.NewDecoder(limited).Decode(&req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+		if len(req.KeyIDs) == 0 || len(req.KeyIDs) > 32 {
+			writeJSONError(w, http.StatusBadRequest, "key_IDs must contain between 1 and 32 entries")
 			return
 		}
 		ids := make([]string, 0, len(req.KeyIDs))
 		for _, item := range req.KeyIDs {
-			if item.KeyID != "" {
-				ids = append(ids, item.KeyID)
+			if item.KeyID == "" || len(item.KeyID) > 128 || !utf8.ValidString(item.KeyID) {
+				writeJSONError(w, http.StatusBadRequest, "invalid key_ID entry")
+				return
 			}
+			ids = append(ids, item.KeyID)
 		}
 		keys, err := s.kme.GetDecKeys(r.Context(), ids)
 		if err != nil {
 			status := http.StatusNotFound
 			if errors.Is(err, kms.ErrKeyAlreadyUsed) {
 				status = http.StatusGone
+			} else if errors.Is(err, kms.ErrClockSkew) {
+				status = http.StatusConflict
 			}
 			writeJSONError(w, status, err.Error())
 			return

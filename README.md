@@ -181,6 +181,19 @@ python simulator/qkd_network_sim.py --distance-km 25 --microservices 1200 --dura
   kubectl apply -f deploy/k8s/qsafe-deployment.yaml
   ```
 
+### 3.8 自動化資安檢測與多方位攻擊測試（STRIDE 資安門檻）
+專案於 `tests/security/` 完整實作 11 項攻防測試與記憶體鑑識腳本（涵蓋 `SEC-MEM-01~03`、`SEC-AGI-01~03`、`SEC-KMS-01~02`、`SEC-SDN-01`、`SEC-TLS-01~02`、`SEC-FUZZ-01`），並已整合至 `.github/workflows/security-gate.yml`：
+```powershell
+# 執行全數安全與邊界攻擊測試（Linux/CI 建議加掛 -race）
+go test -v -count=1 ./tests/security/...
+
+# 執行 ETSI GS QKD 014 原生模糊測試 (Go Fuzzing)
+go test -fuzz=FuzzQKD014Handlers -fuzztime=60s ./tests/security/...
+
+# 執行外部行程記憶體 Canary 殘留鑑識掃描
+python tests/security/scripts/mem_forensics_scan.py --target-bin ./qsafe-platform
+```
+
 ---
 
 ## 4. 國際標準與參考文獻引用 (Standards & Citations)

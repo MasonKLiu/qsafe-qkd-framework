@@ -54,10 +54,12 @@ type RouteResult struct {
 // RelaySessionResult proves end-to-end key establishment over multiple Trusted Relays
 // using One-Time Pad (XOR) hop-by-hop encryption per ITU-T Y.3800.
 type RelaySessionResult struct {
-	Route            RouteResult `json:"route"`
-	KeyBits          int         `json:"key_bits"`
-	EndToEndVerified bool        `json:"end_to_end_verified"`
-	HopsExecuted     int         `json:"hops_executed"`
+	Route                 RouteResult `json:"route"`
+	KeyBits               int         `json:"key_bits"`
+	EndToEndVerified      bool        `json:"end_to_end_verified"`
+	HopsExecuted          int         `json:"hops_executed"`
+	ReroutedAfterFault    bool        `json:"rerouted_after_fault"`
+	DestroyedAbortedHops  int         `json:"destroyed_aborted_hops"`
 }
 
 // Controller implements the ETSI GS QKD 015 SDN Control Plane.
@@ -356,53 +358,90 @@ func (c *Controller) edmondsKarpMaxFlowLocked(src, dst string) int {
 // ExecuteTrustedRelayKeyExchange performs an ITU-T Y.3800 hop-by-hop OTP-encrypted
 // key relay across the computed multi-hop route and deducts 1 key per traversed link.
 func (c *Controller) ExecuteTrustedRelayKeyExchange(src, dst string, keySizeBytes int) (*RelaySessionResult, error) {
+	return c.ExecuteTrustedRelayWithFaultHook(src, dst, keySizeBytes, nil)
+}
+
+// ExecuteTrustedRelayWithFaultHook executes hop-by-hop OTP Trusted Relay forwarding
+// with an optional chaos hook before each hop (SEC-SDN-01). If a mid-relay fiber cut
+// occurs after hop k, all keys consumed on hops 0..k-1 remain permanently destroyed
+// (never rolled back / never reused as OTP), the broken link is marked DOWN, and the
+// controller automatically recomputes an alternate detour path.
+func (c *Controller) ExecuteTrustedRelayWithFaultHook(
+	src, dst string,
+	keySizeBytes int,
+	onBeforeHop func(hopIdx int, linkID string) error,
+) (*RelaySessionResult, error) {
 	if keySizeBytes <= 0 {
 		keySizeBytes = 32
 	}
-	route, err := c.ComputeOptimalRelayPath(src, dst, 1)
-	if err != nil {
-		return nil, err
-	}
 
-	// Source generates end-to-end key K_e2e
-	kE2E := make([]byte, keySizeBytes)
-	if _, err := rand.Read(kE2E); err != nil {
-		return nil, err
-	}
-	defer memsec.Zeroize(kE2E)
+	destroyedAborted := 0
+	rerouted := false
 
-	// Simulate OTP hop-by-hop encryption/decryption at each Trusted Relay node:
-	// C_i = K_e2e XOR K_hop_i, then next relay decrypts K_e2e = C_i XOR K_hop_i.
-	current := make([]byte, keySizeBytes)
-	copy(current, kE2E)
-	defer memsec.Zeroize(current)
-
-	c.mu.Lock()
-	for _, linkID := range route.LinkIDs {
-		hopKey := make([]byte, keySizeBytes)
-		_, _ = rand.Read(hopKey)
-		// Encrypt with hop quantum key
-		cipher := xorBytes(current, hopKey)
-		// Trusted Relay decrypts with identical peer hop quantum key
-		recovered := xorBytes(cipher, hopKey)
-		memsec.Zeroize(hopKey)
-		memsec.Zeroize(cipher)
-		copy(current, recovered)
-		memsec.Zeroize(recovered)
-
-		if l, ok := c.links[linkID]; ok && l.AvailableKeys > 0 {
-			l.AvailableKeys--
+	for attempt := 0; attempt < 2; attempt++ {
+		route, err := c.ComputeOptimalRelayPath(src, dst, 1)
+		if err != nil {
+			return nil, err
 		}
-	}
-	c.mu.Unlock()
 
-	verified := string(current) == string(kE2E)
-	return &RelaySessionResult{
-		Route:            *route,
-		KeyBits:          keySizeBytes * 8,
-		EndToEndVerified: verified,
-		HopsExecuted:     len(route.LinkIDs),
-	}, nil
+		// Source generates fresh end-to-end key K_e2e for this attempt
+		kE2E := make([]byte, keySizeBytes)
+		if _, err := rand.Read(kE2E); err != nil {
+			return nil, err
+		}
+		current := make([]byte, keySizeBytes)
+		copy(current, kE2E)
+
+		faulted := false
+		for hopIdx, linkID := range route.LinkIDs {
+			if onBeforeHop != nil && attempt == 0 {
+				if faultErr := onBeforeHop(hopIdx, linkID); faultErr != nil {
+					// Mark severed link DOWN; DO NOT refund keys already consumed on earlier hops
+					// (OTP keys must be permanently destroyed once used on the wire).
+					_ = c.UpdateLinkTelemetry(linkID, 0.0, 0.0, 0, true)
+					destroyedAborted += hopIdx
+					memsec.Zeroize(kE2E)
+					memsec.Zeroize(current)
+					faulted = true
+					rerouted = true
+					break
+				}
+			}
+
+			hopKey := make([]byte, keySizeBytes)
+			_, _ = rand.Read(hopKey)
+			cipher := xorBytes(current, hopKey)
+			recovered := xorBytes(cipher, hopKey)
+			memsec.Zeroize(hopKey)
+			memsec.Zeroize(cipher)
+			copy(current, recovered)
+			memsec.Zeroize(recovered)
+
+			c.mu.Lock()
+			if l, ok := c.links[linkID]; ok && l.AvailableKeys > 0 {
+				l.AvailableKeys--
+			}
+			c.mu.Unlock()
+		}
+
+		if faulted {
+			continue
+		}
+
+		verified := string(current) == string(kE2E)
+		memsec.Zeroize(kE2E)
+		memsec.Zeroize(current)
+		return &RelaySessionResult{
+			Route:                *route,
+			KeyBits:              keySizeBytes * 8,
+			EndToEndVerified:     verified,
+			HopsExecuted:         len(route.LinkIDs),
+			ReroutedAfterFault:   rerouted,
+			DestroyedAbortedHops: destroyedAborted,
+		}, nil
+	}
+
+	return nil, errors.New("sdn: trusted relay failed after fault reroute attempt")
 }
 
 func xorBytes(a, b []byte) []byte {
