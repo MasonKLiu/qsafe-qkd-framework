@@ -10,25 +10,65 @@ import (
 	"sync"
 )
 
-// HACluster coordinates multiple KME replicas (Active-Active / K8s StatefulSet)
-// to close Gap 1 (Multi-Node HA & Shared State):
-//  1. Consistent Hashing / Sticky Owner routing by key_ID.
-//  2. Atomic cluster-wide One-Time-Use consumption registry preventing cross-pod replay.
-//  3. Automatic failover to healthy standby replicas if a KME node goes offline.
-type HACluster struct {
-	mu           sync.RWMutex
-	nodes        map[string]*KME
-	nodeIDs      []string
-	keyOwner     map[string]string   // key_ID -> owning KME node ID
-	globalUsed   map[string]struct{} // cluster-wide atomic one-time-use barrier
+// DistributedClaimStore abstracts an external atomic consensus / KV store
+// (e.g., etcd v3 Txn, Raft, or Redis Cluster Lua SETNX) so cross-pod One-Time-Use
+// claims survive pod restarts, network partitions, and StatefulSet scaling (Red Line 2).
+type DistributedClaimStore interface {
+	// TryClaimGlobal atomically claims keyID across all KME nodes.
+	// Returns (true, nil) if this caller won the exclusive one-time claim,
+	// or (false, nil) if another pod already claimed keyID.
+	TryClaimGlobal(ctx context.Context, keyID string) (claimed bool, err error)
 }
 
-// NewHACluster initializes a multi-node High-Availability KME cluster coordinator.
+type inMemoryClaimStore struct {
+	mu   sync.Mutex
+	used map[string]struct{}
+}
+
+func newInMemoryClaimStore() *inMemoryClaimStore {
+	return &inMemoryClaimStore{used: make(map[string]struct{})}
+}
+
+func (s *inMemoryClaimStore) TryClaimGlobal(_ context.Context, keyID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.used[keyID]; exists {
+		return false, nil
+	}
+	s.used[keyID] = struct{}{}
+	return true, nil
+}
+
+// HACluster coordinates multiple KME replicas (StatefulSet / Active-Standby)
+// to close Gap 1 & Red Line 2:
+//  1. Consistent Hashing / Sticky Owner routing by key_ID.
+//  2. Atomic cluster-wide One-Time-Use claim via pluggable DistributedClaimStore (etcd/Raft).
+//  3. Automatic failover to healthy standby replicas if a KME node goes offline.
+type HACluster struct {
+	mu         sync.RWMutex
+	nodes      map[string]*KME
+	nodeIDs    []string
+	keyOwner   map[string]string
+	claimStore DistributedClaimStore
+}
+
+// NewHACluster initializes a KME cluster coordinator. Pass nil for claimStore only
+// in single-node/dev mode; multi-pod production clusters MUST supply an external
+// etcd/Raft DistributedClaimStore.
 func NewHACluster(nodes ...*KME) *HACluster {
+	return NewHAClusterWithStore(newInMemoryClaimStore(), nodes...)
+}
+
+// NewHAClusterWithStore initializes a production KME cluster backed by an external
+// atomic DistributedClaimStore (etcd / Raft / Redis Cluster).
+func NewHAClusterWithStore(store DistributedClaimStore, nodes ...*KME) *HACluster {
+	if store == nil {
+		store = newInMemoryClaimStore()
+	}
 	c := &HACluster{
 		nodes:      make(map[string]*KME, len(nodes)),
 		keyOwner:   make(map[string]string),
-		globalUsed: make(map[string]struct{}),
+		claimStore: store,
 	}
 	for _, n := range nodes {
 		c.RegisterNode(n)
@@ -124,23 +164,25 @@ func (c *HACluster) GetDecKeys(ctx context.Context, keyIDs []string) ([]Delivere
 		return nil, errors.New("kms ha: at least one key_ID required")
 	}
 
-	// Atomically claim all key_IDs cluster-wide BEFORE dispatching to replicas
-	// so two pods can never simultaneously dispense the same one-time key.
-	c.mu.Lock()
+	// Atomically claim all key_IDs cluster-wide via DistributedClaimStore (etcd/Raft)
+	// BEFORE dispatching to replicas so two pods can never simultaneously dispense
+	// the same one-time key even across pod restarts or network partitions.
 	for _, id := range keyIDs {
-		if _, used := c.globalUsed[id]; used {
-			c.mu.Unlock()
+		claimed, err := c.claimStore.TryClaimGlobal(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("kms ha: distributed claim store error for %s: %w", id, err)
+		}
+		if !claimed {
 			return nil, fmt.Errorf("%w: cluster-wide replay blocked for %s", ErrKeyAlreadyUsed, id)
 		}
 	}
-	for _, id := range keyIDs {
-		c.globalUsed[id] = struct{}{}
-	}
+
+	c.mu.RLock()
 	replicas := make([]*KME, 0, len(c.nodeIDs))
 	for _, nid := range c.nodeIDs {
 		replicas = append(replicas, c.nodes[nid])
 	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
 	// Try owning replica first (sticky), then fall back to synchronized peer replicas.
 	out := make([]DeliveredKey, 0, len(keyIDs))

@@ -18,7 +18,7 @@ data:
       "active_kem": "ML-KEM-768",
       "backup_kem": "HQC-256-FALLBACK",
       "active_classic_kex": "X25519",
-      "active_signature": "ML-DSA-65",
+      "active_signature": "ECDSA-P384",
       "backup_signature": "SLH-DSA-SHAKE-256f",
       "kdf_hash": "SHA3-256",
       "symmetric_cipher": "AES-256-GCM",
@@ -36,22 +36,56 @@ data:
       "cnsa2_strict": false
     }
 ---
-apiVersion: apps/v1
-kind: Deployment
+# Headless Service for stable StatefulSet DNS identity (Red Line 2 fix:
+# Stateful KME MUST NEVER use stateless Deployment + HPA which causes split-brain
+# and cross-pod replay on pod churn; use fixed StatefulSet + external etcd/Raft store).
+apiVersion: v1
+kind: Service
+metadata:
+  name: qsafe-kme-headless
+  namespace: qsafe-system
+spec:
+  clusterIP: None
+  selector:
+    app: qsafe-kme
+  ports:
+    - name: http-ui
+      port: 8080
+      targetPort: http-ui
+---
+apiVersion: v1
+kind: Service
 metadata:
   name: qsafe-control-plane
   namespace: qsafe-system
-  labels:
-    app: qsafe-control-plane
 spec:
-  replicas: 2
+  selector:
+    app: qsafe-kme
+  ports:
+    - name: http-ui
+      port: 8080
+      targetPort: http-ui
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: qsafe-kme
+  namespace: qsafe-system
+  labels:
+    app: qsafe-kme
+spec:
+  serviceName: qsafe-kme-headless
+  # Fixed topology: replicas: 1 for single physical QKD pair, or fixed Active-Standby
+  # paired with an external etcd/Raft DistributedClaimStore. Do NOT attach HPA here.
+  replicas: 1
   selector:
     matchLabels:
-      app: qsafe-control-plane
+      app: qsafe-kme
   template:
     metadata:
       labels:
-        app: qsafe-control-plane
+        app: qsafe-kme
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8080"
@@ -60,19 +94,26 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: qsafe
-          image: ghcr.io/your-org/qsafe-platform:latest
+          image: ghcr.io/masonkliu/qsafe-platform:latest
           imagePullPolicy: IfNotPresent
+          env:
+            # Enforce Go 1.26 native FIPS 140-3 cryptographic module at runtime (Red Line 3)
+            - name: GODEBUG
+              value: "fips140=only"
           args:
+            - "--mode=qkd-enterprise"
+            - "--fips-strict=true"
             - "--ui=0.0.0.0:8080"
             - "--policy=/etc/qsafe/crypto_policy.json"
             - "--driver=simulated"
-            # For real physical QKD hardware, switch to:
+            # For real physical QKD hardware + external WORM SIEM anchor:
             # - "--driver=etsi-hardware"
             # - "--hw-endpoint=https://qkd-appliance.qsafe-system.svc:8443"
             # - "--hw-peer-sae=SAE-SLAVE-APP"
             # - "--hw-ca=/etc/qsafe/certs/ca.pem"
             # - "--hw-cert=/etc/qsafe/certs/client.pem"
             # - "--hw-key=/etc/qsafe/certs/client.key"
+            # - "--siem-anchor-url=https://worm-siem.corp.internal/api/v1/anchors"
           ports:
             - name: http-ui
               containerPort: 8080
@@ -86,10 +127,10 @@ spec:
               add: ["IPC_LOCK"] # Required for mlock() pinned KMS memory
           resources:
             requests:
-              cpu: "100m"
-              memory: "128Mi"
+              cpu: "200m"
+              memory: "256Mi"
             limits:
-              cpu: "500m"
+              cpu: "1000m"
               memory: "512Mi"
           livenessProbe:
             httpGet:
@@ -112,39 +153,16 @@ spec:
           configMap:
             name: qsafe-crypto-policy
 ---
-apiVersion: v1
-kind: Service
+apiVersion: policy/v1
+kind: PodDisruptionBudget
 metadata:
-  name: qsafe-control-plane
+  name: qsafe-kme-pdb
   namespace: qsafe-system
 spec:
+  minAvailable: 1
   selector:
-    app: qsafe-control-plane
-  ports:
-    - name: http-ui
-      port: 8080
-      targetPort: http-ui
-  type: ClusterIP
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: qsafe-control-plane-hpa
-  namespace: qsafe-system
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: qsafe-control-plane
-  minReplicas: 2
-  maxReplicas: 6
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70
+    matchLabels:
+      app: qsafe-kme
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -154,7 +172,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app: qsafe-control-plane
+      app: qsafe-kme
   policyTypes:
     - Ingress
   ingress:

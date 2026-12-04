@@ -10,11 +10,13 @@ COPY pkg ./pkg
 COPY sdk ./sdk
 COPY cmd ./cmd
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFIPS140=v1.0.0 \
     go build -trimpath -ldflags="-s -w" -o /out/qsafe-platform ./cmd/qsafe-platform
 
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
+
+ENV GODEBUG=fips140=on
 
 COPY --from=builder /out/qsafe-platform /app/qsafe-platform
 COPY --from=builder /src/configs/crypto_policy.json /app/configs/crypto_policy.json

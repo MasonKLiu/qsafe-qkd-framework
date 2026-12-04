@@ -3,9 +3,6 @@ package tests
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -163,20 +160,27 @@ func TestHSMSoftLockedVaultAndReloadablePKI(t *testing.T) {
 	}
 }
 
-// Gap 3: Genuine Hash-Based PQC Signatures (WOTS+ SHAKE256), Composite Signer & strongSwan RFC 8784 Export
-func TestPostQuantumWOTSSignaturesAndStrongSwanPPK(t *testing.T) {
+// Gap 3 & Red Line 1: FIPS-Validated SignatureProvider (No Roll-Your-Own Crypto) & strongSwan RFC 8784 Export
+func TestFIPSSignatureProviderAndStrongSwanPPK(t *testing.T) {
 	msg := []byte("QSAFE-POLICY-V2026-APPROVED-DIGEST")
 
-	ecKey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	compSig, err := cryptoagility.SignComposite(ecKey, msg)
+	signer, err := cryptoagility.GetSignatureProvider("ECDSA-P384")
+	if err != nil || !signer.FIPSValidated() {
+		t.Fatalf("expected FIPS-validated ECDSA-P384 provider: %v", err)
+	}
+	pub, priv, err := signer.GenerateKeyPair()
 	if err != nil {
-		t.Fatalf("SignComposite failed: %v", err)
+		t.Fatalf("GenerateKeyPair failed: %v", err)
 	}
-	if !cryptoagility.VerifyComposite(&ecKey.PublicKey, msg, compSig) {
-		t.Fatalf("VerifyComposite failed on valid message")
+	sig, err := signer.Sign(priv, msg)
+	if err != nil {
+		t.Fatalf("Sign failed: %v", err)
 	}
-	if cryptoagility.VerifyComposite(&ecKey.PublicKey, []byte("TAMPERED"), compSig) {
-		t.Fatalf("VerifyComposite accepted tampered message!")
+	if !signer.Verify(pub, msg, sig) {
+		t.Fatalf("Verify failed on valid message")
+	}
+	if signer.Verify(pub, []byte("TAMPERED"), sig) {
+		t.Fatalf("Verify accepted tampered message!")
 	}
 
 	// strongSwan swanctl.conf atomic PPK export

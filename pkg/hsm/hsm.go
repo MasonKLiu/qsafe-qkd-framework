@@ -82,13 +82,12 @@ func (s *SoftLockedHSM) WrapKey(_ context.Context, keyName string, plaintextKey 
 	if err != nil {
 		return "", 0, err
 	}
-	gcm, err := cipher.NewGCM(block)
+	// FIPS 140-3 SP 800-38D requires module-internal random nonce generation.
+	gcm, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return "", 0, err
 	}
-	nonce := make([]byte, gcm.NonceSize())
-	_, _ = rand.Read(nonce)
-	ct := gcm.Seal(nonce, nonce, plaintextKey, []byte(fmt.Sprintf("qsafe-hsm:%s:v%d", keyName, ver)))
+	ct := gcm.Seal(nil, nil, plaintextKey, []byte(fmt.Sprintf("qsafe-hsm:%s:v%d", keyName, ver)))
 	return fmt.Sprintf("qsafe:v%d:%s", ver, base64.StdEncoding.EncodeToString(ct)), ver, nil
 }
 
@@ -125,15 +124,11 @@ func (s *SoftLockedHSM) UnwrapKey(_ context.Context, keyName string, wrapped str
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) < gcm.NonceSize() {
-		return nil, errors.New("hsm: truncated wrapped key")
-	}
-	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
-	return gcm.Open(nil, nonce, ct, []byte(fmt.Sprintf("qsafe-hsm:%s:v%d", keyName, ver)))
+	return gcm.Open(nil, nil, raw, []byte(fmt.Sprintf("qsafe-hsm:%s:v%d", keyName, ver)))
 }
 
 func (s *SoftLockedHSM) RotateKEK(_ context.Context, keyName string) (int, error) {

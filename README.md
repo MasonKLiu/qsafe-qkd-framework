@@ -1,6 +1,7 @@
 # QSAFE — 企業級量子安全通訊與應用層介接生產框架
 
-[![Go 1.26](https://img.shields.io/badge/Go-1.26%20Native%20FIPS%20203-00ADD8?logo=go)](https://go.dev/)
+[![QSAFE Security Gates](https://github.com/MasonKLiu/qsafe-qkd-framework/actions/workflows/security-gate.yml/badge.svg)](https://github.com/MasonKLiu/qsafe-qkd-framework/actions/workflows/security-gate.yml)
+[![Go 1.26](https://img.shields.io/badge/Go-1.26%20FIPS%20140--3%20%26%20203-00ADD8?logo=go)](https://go.dev/)
 [![Python 3.15](https://img.shields.io/badge/Python-3.15%20Simulator%20%26%20SDK-3776AB?logo=python)](https://www.python.org/)
 [![ETSI QKD 004/014/015](https://img.shields.io/badge/ETSI-GS%20QKD%20004%20%7C%20014%20%7C%20015-1f6feb)](https://www.etsi.org/)
 [![NIST FIPS 203/205](https://img.shields.io/badge/NIST-FIPS%20203%20%26%20205-059669)](https://csrc.nist.gov/)
@@ -30,7 +31,8 @@
 
 為最大化金融與政務環境的供應鏈安全，本專案核心程式碼**完全使用 Go 1.26 原生標準庫與作業系統原生介面**：
 - **後量子金鑰封裝**：Go 1.26 原生 `crypto/mlkem`（NIST FIPS 203 `ML-KEM-768`、`ML-KEM-1024`）
-- **抗量子雜湊數位簽章**：自研純 Go `WOTS+` over `crypto/sha3.NewSHAKE256`（FIPS 205 核心雜湊簽章原語）+ `ECDSA-P384` 複合簽章（[signatures.go](pkg/cryptoagility/signatures.go)）
+- **合規數位簽章（零自研密碼原語）**：嚴格禁止 Roll-Your-Own Crypto；內建 Go 1.26 原生 FIPS 140-3 驗證 `ECDSA-P384`（`pkg/cryptoagility/signatures.go`），並透過 `RegisterSignatureProvider` 強制只接受 `FIPSValidated() == true` 的外部 `ML-DSA`（FIPS 204）/ `SLH-DSA`（FIPS 205）Provider
+- **FIPS 140-3 嚴格執行期**：支援 Go 1.26 原生 `GOFIPS140=v1.0.0` 編譯與 `GODEBUG=fips140=only` 執行期強檢（`--fips-strict=true`）
 - **混合傳輸層協定**：Go 1.26 原生 `crypto/tls`（`tls.X25519MLKEM768`、`tls.SecP384r1MLKEM1024`、`tls.SecP256r1MLKEM768`）+ RFC 5705 `ExportKeyingMaterial`
 - **混合金鑰衍生與對稱加密**：`crypto/hkdf`、`crypto/sha3`、`crypto/sha512`（SHA-384）、`crypto/ecdh`（X25519 / P-384）、`crypto/aes`（AES-256-GCM）
 - **作業系統記憶體鎖定**：Windows `kernel32.dll` (`VirtualLock` / `VirtualUnlock`) 與 Linux/Unix `syscall.Mlock` / `Munlock`
@@ -39,12 +41,12 @@
 
 | 模組路徑 | 解決的企業級生產課題 | 核心功能 |
 | :--- | :--- | :--- |
-| `pkg/kms/ha_cluster.go` | **缺口 1：多節點 HA 與狀態同步** | 一致性雜湊（SHA3-256）路由、跨 Pod 原子一次性消費防重放（`globalUsed`）、節點故障自動切換 |
+| `pkg/kms/ha_cluster.go`<br>`deploy/k8s/qsafe-deployment.yaml` | **缺口 1：有狀態 HA 與 K8s StatefulSet** | 一致性雜湊路由、可抽換 `DistributedClaimStore`（對接 etcd/Raft 跨 Pod 原子消費鎖）；K8s 採用 **StatefulSet + PodDisruptionBudget**（嚴禁對有狀態 KME 套用 HPA） |
 | `pkg/hsm/hsm.go`<br>`pkg/mtls/loader.go` | **缺口 2：HSM 與企業 PKI 輪換** | 支援 **HashiCorp Vault Transit Engine** 與 OS 鎖定記憶體 `SoftLockedHSM`（版本化 KEK 輪換）；支援 cert-manager / SPIFFE 憑證熱重載 |
-| `pkg/cryptoagility/signatures.go`<br>`pkg/protocol/ikev2_strongswan.go` | **缺口 3：抗量子簽章與真實 VPN 串接** | 真實雜湊抗量子簽章 `WOTS+ (SHAKE256)` + `ECDSA-P384` 複合簽章；原子寫入 Linux `strongSwan swanctl` RFC 8784 PPK 設定（`0600`） |
+| `pkg/cryptoagility/signatures.go`<br>`pkg/cryptoagility/fips.go`<br>`pkg/protocol/ikev2_strongswan.go` | **缺口 3：FIPS 140-3 執行期、合規簽章與 VPN** | 零自研密碼原語（`SignatureProvider` 拒絕未驗證實作）、Go 原生 `GOFIPS140` 啟動強檢、廠商硬體 Profile（IDQ/Toshiba）與 Linux `strongSwan` RFC 8784 PPK 原子寫入 |
 | `pkg/sdn/restconf.go` | **缺口 4：SDN 真實南北向協定** | 完整 **ETSI GS QKD 015 RESTCONF / YANG JSON** API（拓撲查詢、遙測推送、路徑計算與中繼 RPC） |
 | `pkg/memsec/pool.go` | **缺口 5：Go Heap 記憶體殘留控制** | `ScrubbedBufferPool` 每次歸還緩衝區皆強制 `Zeroize` 全容量覆寫，大幅降低 JSON/Base64 序列化殘留 |
-| `pkg/audit/siem.go`<br>`pkg/qkd014/rbac.go` | **缺口 6：不可竄改稽核、RBAC 與追蹤** | SHA3-256 雜湊鏈 NDJSON SIEM 稽核日誌（`VerifyChain` 驗證防竄改）、角色權限（Admin/Priority/Standard/Auditor）、Token-Bucket 限流與 W3C `X-Trace-ID` |
+| `pkg/audit/siem.go`<br>`pkg/qkd014/rbac.go` | **缺口 6：遠端 WORM 錨定稽核、RBAC 與追蹤** | SHA3-256 雜湊鏈 NDJSON + **外部 WORM / 遠端 SIEM 雜湊根錨定（`HTTPWORMAnchorSink` + `VerifyAgainstAnchor` 防整鏈偽造）**、RBAC 限流與 W3C `X-Trace-ID` |
 | `sdk/go/sdk.go` | **效能優化：高併發 Session Key 快取** | `EnableSessionCaching(ttl, maxRequests)` 將衍生金鑰鎖定於 RAM 快取並定時輪換，消除逐次請求的 KME RTT，支援數萬 QPS |
 
 ---
@@ -107,10 +109,11 @@ go build -o bin/qsafe-platform ./cmd/qsafe-platform
    defer tde.Close()
    envelope, _ := tde.EncryptEnvelope(ctx, sensitiveRecord, []byte("table=customers"))
    ```
-4. **為軟體發佈、策略檔或合約加上抗量子複合簽章（`pkg/cryptoagility`）**：
+4. **為軟體發佈、策略檔或合約加上 FIPS 驗證簽章（`pkg/cryptoagility`）**：
    ```go
-   sig, _ := cryptoagility.SignComposite(ecdsaPrivKey, artifactBytes) // ECDSA-P384 + WOTS+ SHAKE256
-   ok := cryptoagility.VerifyComposite(&ecdsaPrivKey.PublicKey, artifactBytes, sig)
+   signer, _ := cryptoagility.GetSignatureProvider("ECDSA-P384") // FIPS 140-3 驗證；可外掛 FIPS ML-DSA/SLH-DSA
+   sig, _ := signer.Sign(privDER, artifactBytes)
+   ok := signer.Verify(pubDER, artifactBytes, sig)
    ```
 
 ---
@@ -133,6 +136,8 @@ export VAULT_TOKEN="hvs.your-short-lived-vault-token"
   --hw-key=/etc/qsafe/certs/kme-client.key \
   --vault-addr=https://vault.corp.internal:8200 \
   --audit-log=/var/log/qsafe/siem-audit.ndjson \
+  --siem-anchor-url=https://worm-siem.corp.internal/api/v1/anchors \
+  --fips-strict=true \
   --policy=/etc/qsafe/crypto_policy.json \
   --ui=0.0.0.0:8080
 ```
@@ -178,7 +183,22 @@ python3 simulator/qkd_network_sim.py --distance-km 25 --microservices 1200 --dur
 
 ---
 
-## 6. 國際標準與權威參考文獻引用
+## 6. 生產就緒檢核表（Production Readiness & Pre-Deployment Checklist）
+
+本專案已於程式碼與 CI 層面清除全部 4 條合規紅線；實際導入金融 / 政務機房前，請依下表確認機房環境前置條件：
+
+| 檢核項目 | 狀態 | 說明 |
+| :--- | :--- | :--- |
+| **零自研密碼原語（No Roll-Your-Own Crypto）** | ✅ 已完成 | 已移除自研 WOTS+；所有內建密碼皆使用 Go 1.26 標準庫，外部簽章介面強制檢核 `FIPSValidated()` |
+| **Go FIPS 140-3 嚴格編譯與執行期** | ✅ 已完成 | `Dockerfile` 與 CI Gate 6 強制驗證 `GOFIPS140=v1.0.0` + `GODEBUG=fips140=only` |
+| **有狀態 KME StatefulSet 與外部共識介面** | ✅ 已完成 | K8s 已改為 `StatefulSet + PDB`（移除有狀態 HPA）；多節點部署須注入外部 `etcd/Raft` 實作 `DistributedClaimStore` |
+| **SIEM 外部 WORM 雜湊根錨定** | ✅ 已完成 | 已實作 `HTTPWORMAnchorSink` 與 `SEC-AUDIT-01` 防整鏈偽造測試；上線時須設定唯寫（Write-Only）WORM Bucket / SIEM URL |
+| **實體 QKD 硬體實機 IOP 驗收** | ⏳ 機房階段 | 驅動已內建 IDQ / Toshiba Profile，上線前須於目標機房與實體光纖設備完成互通驗收 |
+| **第三方滲透測試與合規簽核** | ⏳ 稽核階段 | 金融 / 政務正式上線前須由獨立第三方資安機構出具滲透測試與法規簽核報告 |
+
+---
+
+## 7. 國際標準與權威參考文獻引用
 
 1. **NIST FIPS 203 (2024)** — *Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)*. <https://doi.org/10.6028/NIST.FIPS.203>
 2. **NIST FIPS 204 (2024)** — *Module-Lattice-Based Digital Signature Standard (ML-DSA)*. <https://doi.org/10.6028/NIST.FIPS.204>

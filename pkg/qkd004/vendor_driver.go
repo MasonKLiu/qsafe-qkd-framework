@@ -17,11 +17,44 @@ import (
 	"time"
 )
 
+// VendorProfile encodes vendor-specific ETSI GS QKD 014 interoperability quirks
+// (Red Line 3: ID Quantique Cerberis XGR, Toshiba QKD, Generic ETSI-014).
+type VendorProfile struct {
+	Name              string
+	CustomHeaders     map[string]string
+	MaxRetries429     int
+	RetryBackoff      time.Duration
+	Treat400AsEmpty   bool // Some appliances return HTTP 400 when pool is momentarily empty
+}
+
+var (
+	ProfileGenericETSI014 = VendorProfile{
+		Name:          "ETSI-Generic-014",
+		MaxRetries429: 2,
+		RetryBackoff:  50 * time.Millisecond,
+	}
+	ProfileIDQuantiqueCerberis = VendorProfile{
+		Name:            "IDQuantique-Cerberis-XGR",
+		CustomHeaders:   map[string]string{"Accept": "application/json"},
+		MaxRetries429:   3,
+		RetryBackoff:    100 * time.Millisecond,
+		Treat400AsEmpty: false,
+	}
+	ProfileToshibaQKD = VendorProfile{
+		Name:            "Toshiba-QKD-Multiplexed",
+		CustomHeaders:   map[string]string{"Accept": "application/json"},
+		MaxRetries429:   3,
+		RetryBackoff:    100 * time.Millisecond,
+		Treat400AsEmpty: true,
+	}
+)
+
 // VendorHardwareConfig configures a real physical QKD appliance driver
 // (compatible with ID Quantique Cerberis XGR, Toshiba QKD, QNu Armos, and
 // any vendor exposing an ETSI GS QKD 014 / 004 HTTPS+mTLS interface).
 type VendorHardwareConfig struct {
 	VendorName      string        // e.g., "IDQuantique-Cerberis", "Toshiba-QKD", "ETSI-Generic"
+	Profile         VendorProfile // Optional vendor IOP profile (defaults to ProfileGenericETSI014)
 	LinkID          string        // Logical link ID for SDN telemetry
 	EndpointURL     string        // e.g., "https://10.10.0.10:8443"
 	TargetPeerSAEID string        // Peer SAE ID registered on the physical KME
@@ -58,6 +91,12 @@ func NewVendorHardwareDriver(cfg VendorHardwareConfig) (*VendorHardwareDriver, e
 	}
 	if cfg.LinkID == "" {
 		cfg.LinkID = "HW-" + cfg.VendorName
+	}
+	if cfg.Profile.Name == "" {
+		cfg.Profile = ProfileGenericETSI014
+	}
+	if cfg.Profile.RetryBackoff <= 0 {
+		cfg.Profile.RetryBackoff = 50 * time.Millisecond
 	}
 
 	tlsCfg := cfg.TLSConfig
@@ -172,21 +211,35 @@ func (d *VendorHardwareDriver) GetKey(ctx context.Context, ksid string, index ui
 		Number: 1,
 		Size:   qos.KeyChunkSizeBytes * 8,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return KeyChunk{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		d.markLinkDown()
-		return KeyChunk{}, fmt.Errorf("%w: %v", ErrFiberCut, err)
+	var resp *http.Response
+	for attempt := 0; attempt <= d.cfg.Profile.MaxRetries429; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+		if err != nil {
+			return KeyChunk{}, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for hk, hv := range d.cfg.Profile.CustomHeaders {
+			req.Header.Set(hk, hv)
+		}
+		resp, err = d.httpClient.Do(req)
+		if err != nil {
+			d.markLinkDown()
+			return KeyChunk{}, fmt.Errorf("%w: %v", ErrFiberCut, err)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < d.cfg.Profile.MaxRetries429 {
+			resp.Body.Close()
+			time.Sleep(d.cfg.Profile.RetryBackoff)
+			continue
+		}
+		break
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusServiceUnavailable {
+	if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
 		d.markLinkDown()
+		return KeyChunk{}, ErrRateLimited
+	}
+	if resp.StatusCode == http.StatusBadRequest && d.cfg.Profile.Treat400AsEmpty {
 		return KeyChunk{}, ErrRateLimited
 	}
 	if resp.StatusCode != http.StatusOK {

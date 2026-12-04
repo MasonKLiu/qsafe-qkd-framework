@@ -18,6 +18,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+          cache: false
 
       - name: Setup Python 3
         uses: actions/setup-python@v5
@@ -43,3 +44,9 @@ jobs:
 
       - name: Gate 5 — Discrete-Event QKD Network Stress Simulator
         run: python3 simulator/qkd_network_sim.py --distance-km 25 --microservices 1200 --duration 60
+
+      - name: Gate 6 — Go FIPS 140-3 Strict Runtime Verification (Red Line 3)
+        env:
+          GOFIPS140: v1.0.0
+          GODEBUG: fips140=only
+        run: go test -v -count=1 ./tests/...

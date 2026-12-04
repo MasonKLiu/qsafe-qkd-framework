@@ -330,13 +330,12 @@ func (p *QuantumKeyProvider) EncryptEnvelope(ctx context.Context, plaintext, aad
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
+	// FIPS 140-3 compliant AES-256-GCM with module-generated random nonce.
+	gcm, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, err
 	}
-	nonce := make([]byte, gcm.NonceSize())
-	_, _ = rand.Read(nonce)
-	ct := gcm.Seal(nil, nonce, plaintext, aad)
+	ct := gcm.Seal(nil, nil, plaintext, aad)
 
 	return &QuantumEnvelope{
 		Algorithm:     "AES-256-GCM",
@@ -345,7 +344,7 @@ func (p *QuantumKeyProvider) EncryptEnvelope(ctx context.Context, plaintext, aad
 		QKDIncluded:   len(qkdKey) > 0,
 		KEMCiphertext: base64.StdEncoding.EncodeToString(kemCT),
 		Salt:          base64.StdEncoding.EncodeToString(salt),
-		Nonce:         base64.StdEncoding.EncodeToString(nonce),
+		Nonce:         "module-internal",
 		Ciphertext:    base64.StdEncoding.EncodeToString(ct),
 	}, nil
 }
@@ -394,10 +393,6 @@ func (p *QuantumKeyProvider) DecryptEnvelope(ctx context.Context, env *QuantumEn
 	if err != nil {
 		return nil, err
 	}
-	nonce, err := base64.StdEncoding.DecodeString(env.Nonce)
-	if err != nil {
-		return nil, err
-	}
 	ct, err := base64.StdEncoding.DecodeString(env.Ciphertext)
 	if err != nil {
 		return nil, err
@@ -421,9 +416,9 @@ func (p *QuantumKeyProvider) DecryptEnvelope(ctx context.Context, env *QuantumEn
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, err
 	}
-	return gcm.Open(nil, nonce, ct, aad)
+	return gcm.Open(nil, nil, ct, aad)
 }

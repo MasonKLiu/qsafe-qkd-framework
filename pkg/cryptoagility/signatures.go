@@ -4,192 +4,103 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha3"
 	"crypto/sha512"
-	"crypto/subtle"
+	"crypto/x509"
 	"errors"
-
-	"qsafe/pkg/memsec"
+	"fmt"
+	"sync"
 )
 
-// WOTSPQCSignature implements a genuine quantum-resistant Winternitz Hash-Based
-// Signature (WOTS+, Winternitz parameter w=16, n=32 bytes, SHAKE256 per NIST FIPS 205
-// building blocks). Security rests purely on SHAKE256 preimage/collision resistance,
-// completely independent of lattice or factoring assumptions (Gap 3).
-const (
-	wotsN    = 32 // 256-bit security parameter
-	wotsLen1 = 64 // 256 bits / 4 bits per nibble
-	wotsLen2 = 3  // checksum nibbles (max checksum 64*15 = 960 < 16^3)
-	wotsLen  = wotsLen1 + wotsLen2
+// SignatureProvider abstracts enterprise digital signatures so QSAFE NEVER rolls
+// its own cryptographic primitives (Red Line 1).
+//
+// Built-in default: ECDSA-P384 (Go 1.26 FIPS 140-3 validated crypto/ecdsa + SHA-384).
+// External PQC slot: register a FIPS-validated ML-DSA (FIPS 204) or SLH-DSA (FIPS 205)
+// provider (e.g., via OpenSSL 3.5+ FIPS Provider or future Go stdlib crypto/mldsa).
+type SignatureProvider interface {
+	Algorithm() string
+	Standard() string
+	FIPSValidated() bool
+	GenerateKeyPair() (pubKey []byte, privKey []byte, err error)
+	Sign(privKey, message []byte) ([]byte, error)
+	Verify(pubKey, message, sig []byte) bool
+}
+
+var (
+	sigRegistryMu sync.RWMutex
+	sigRegistry   = map[string]SignatureProvider{
+		"ECDSA-P384": ECDSAP384FIPSProvider{},
+	}
 )
 
-// WOTSKeyPair holds a single-use quantum-resistant WOTS+ keypair in locked RAM.
-type WOTSKeyPair struct {
-	Seed   *memsec.LockedBuffer // 32-byte secret seed
-	PubKey []byte               // 32-byte root hash of all 67 chain endpoints
-	used   bool
+// RegisterSignatureProvider registers an externally audited / FIPS-validated
+// signature provider (such as ML-DSA-65 / ML-DSA-87 / SLH-DSA-SHAKE-256f).
+func RegisterSignatureProvider(p SignatureProvider) error {
+	if p == nil || p.Algorithm() == "" {
+		return errors.New("cryptoagility: invalid signature provider")
+	}
+	if !p.FIPSValidated() {
+		return fmt.Errorf("cryptoagility: refusing unvalidated signature provider %q (Roll-Your-Own Crypto prohibited)", p.Algorithm())
+	}
+	sigRegistryMu.Lock()
+	defer sigRegistryMu.Unlock()
+	sigRegistry[p.Algorithm()] = p
+	return nil
 }
 
-// GenerateWOTSKeyPair creates a fresh 256-bit quantum-resistant WOTS+ keypair.
-func GenerateWOTSKeyPair() (*WOTSKeyPair, error) {
-	seed := make([]byte, wotsN)
-	if _, err := rand.Read(seed); err != nil {
-		return nil, err
-	}
-	pub := deriveWOTSPubKey(seed)
-	lb, err := memsec.AllocLocked(seed)
-	memsec.Zeroize(seed)
-	if err != nil {
-		return nil, err
-	}
-	return &WOTSKeyPair{Seed: lb, PubKey: pub}, nil
-}
-
-// Sign produces a genuine hash-based post-quantum signature and immediately destroys
-// the private seed (strict one-time signature safety).
-func (k *WOTSKeyPair) Sign(message []byte) ([]byte, error) {
-	if k.used {
-		return nil, errors.New("cryptoagility: WOTS+ private key already used and destroyed")
-	}
-	seed, ok := k.Seed.BytesCopy()
+// GetSignatureProvider looks up a registered FIPS-validated signature provider.
+func GetSignatureProvider(alg string) (SignatureProvider, error) {
+	sigRegistryMu.RLock()
+	defer sigRegistryMu.RUnlock()
+	p, ok := sigRegistry[alg]
 	if !ok {
-		return nil, errors.New("cryptoagility: WOTS+ seed zeroized")
+		return nil, fmt.Errorf("cryptoagility: signature provider %q not registered", alg)
 	}
-	defer memsec.Zeroize(seed)
-
-	digits := wotsMessageDigits(message)
-	sig := make([]byte, wotsLen*wotsN)
-	for i := 0; i < wotsLen; i++ {
-		sk := wotsChainStart(seed, i)
-		node := wotsChain(sk, 0, digits[i])
-		copy(sig[i*wotsN:(i+1)*wotsN], node)
-		memsec.Zeroize(sk)
-	}
-	k.used = true
-	k.Seed.Destroy()
-	return sig, nil
+	return p, nil
 }
 
-// VerifyWOTSSignature verifies a WOTS+ SHAKE256 signature against its 32-byte public key.
-func VerifyWOTSSignature(pubKey, message, sig []byte) bool {
-	if len(pubKey) != wotsN || len(sig) != wotsLen*wotsN {
-		return false
+// ECDSAP384FIPSProvider implements CNSA-aligned ECDSA P-384 + SHA-384 using Go 1.26's
+// native FIPS 140-3 validated standard library.
+type ECDSAP384FIPSProvider struct{}
+
+func (ECDSAP384FIPSProvider) Algorithm() string  { return "ECDSA-P384" }
+func (ECDSAP384FIPSProvider) Standard() string   { return "NIST FIPS 186-5 / FIPS 140-3 (Go stdlib)" }
+func (ECDSAP384FIPSProvider) FIPSValidated() bool { return true }
+
+func (ECDSAP384FIPSProvider) GenerateKeyPair() ([]byte, []byte, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
 	}
-	digits := wotsMessageDigits(message)
-	h := sha3.NewSHAKE256()
-	_, _ = h.Write([]byte("QSAFE-WOTS-PUB-V1"))
-	for i := 0; i < wotsLen; i++ {
-		chunk := sig[i*wotsN : (i+1)*wotsN]
-		endpoint := wotsChain(chunk, digits[i], 15-digits[i])
-		_, _ = h.Write(endpoint)
+	pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return nil, nil, err
 	}
-	computed := make([]byte, wotsN)
-	_, _ = h.Read(computed)
-	return subtle.ConstantTimeCompare(computed, pubKey) == 1
-}
-
-func deriveWOTSPubKey(seed []byte) []byte {
-	h := sha3.NewSHAKE256()
-	_, _ = h.Write([]byte("QSAFE-WOTS-PUB-V1"))
-	for i := 0; i < wotsLen; i++ {
-		sk := wotsChainStart(seed, i)
-		ep := wotsChain(sk, 0, 15)
-		_, _ = h.Write(ep)
-		memsec.Zeroize(sk)
+	privDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return nil, nil, err
 	}
-	pub := make([]byte, wotsN)
-	_, _ = h.Read(pub)
-	return pub
+	return pubDER, privDER, nil
 }
 
-func wotsChainStart(seed []byte, idx int) []byte {
-	h := sha3.NewSHAKE256()
-	_, _ = h.Write([]byte("QSAFE-WOTS-SK-V1"))
-	_, _ = h.Write(seed)
-	_, _ = h.Write([]byte{byte(idx >> 8), byte(idx)})
-	out := make([]byte, wotsN)
-	_, _ = h.Read(out)
-	return out
-}
-
-func wotsChain(in []byte, startStep, steps int) []byte {
-	cur := make([]byte, wotsN)
-	copy(cur, in)
-	for s := 0; s < steps; s++ {
-		h := sha3.NewSHAKE256()
-		_, _ = h.Write([]byte("QSAFE-WOTS-F"))
-		_, _ = h.Write([]byte{byte(startStep + s)})
-		_, _ = h.Write(cur)
-		_, _ = h.Read(cur)
-	}
-	return cur
-}
-
-func wotsMessageDigits(msg []byte) [wotsLen]int {
-	sum := sha3.Sum256(msg)
-	var digits [wotsLen]int
-	csum := 0
-	for i := 0; i < wotsN; i++ {
-		hi := int(sum[i] >> 4)
-		lo := int(sum[i] & 0x0f)
-		digits[2*i] = hi
-		digits[2*i+1] = lo
-		csum += (15 - hi) + (15 - lo)
-	}
-	digits[64] = (csum >> 8) & 0x0f
-	digits[65] = (csum >> 4) & 0x0f
-	digits[66] = csum & 0x0f
-	return digits
-}
-
-// CompositeSignature bundles a classical ECDSA-P384 signature with a post-quantum
-// hash-based WOTS+ SHAKE256 signature for hybrid artifact/policy verification.
-type CompositeSignature struct {
-	Algorithm   string `json:"algorithm"`
-	ECDSASig    []byte `json:"ecdsa_sig"`
-	PQCSig      []byte `json:"pqc_sig"`
-	PQCPubKey   []byte `json:"pqc_pub_key"`
-}
-
-// SignComposite produces a dual Classic (ECDSA-P384) + PQC (WOTS-SHAKE256) signature.
-func SignComposite(ecKey *ecdsa.PrivateKey, message []byte) (*CompositeSignature, error) {
-	if ecKey == nil {
-		var err error
-		ecKey, err = ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-		if err != nil {
-			return nil, err
-		}
+func (ECDSAP384FIPSProvider) Sign(privKey, message []byte) ([]byte, error) {
+	priv, err := x509.ParseECPrivateKey(privKey)
+	if err != nil {
+		return nil, err
 	}
 	digest := sha512.Sum384(message)
-	ecSig, err := ecdsa.SignASN1(rand.Reader, ecKey, digest[:])
-	if err != nil {
-		return nil, err
-	}
-	wotsKP, err := GenerateWOTSKeyPair()
-	if err != nil {
-		return nil, err
-	}
-	pqcSig, err := wotsKP.Sign(message)
-	if err != nil {
-		return nil, err
-	}
-	return &CompositeSignature{
-		Algorithm: "COMPOSITE-ECDSA-P384+WOTS-SHAKE256",
-		ECDSASig:  ecSig,
-		PQCSig:    pqcSig,
-		PQCPubKey: wotsKP.PubKey,
-	}, nil
+	return ecdsa.SignASN1(rand.Reader, priv, digest[:])
 }
 
-// VerifyComposite requires BOTH the classical ECDSA-P384 and post-quantum WOTS+
-// signatures to verify cleanly.
-func VerifyComposite(ecPub *ecdsa.PublicKey, message []byte, sig *CompositeSignature) bool {
-	if ecPub == nil || sig == nil {
+func (ECDSAP384FIPSProvider) Verify(pubKey, message, sig []byte) bool {
+	anyPub, err := x509.ParsePKIXPublicKey(pubKey)
+	if err != nil {
+		return false
+	}
+	ecPub, ok := anyPub.(*ecdsa.PublicKey)
+	if !ok {
 		return false
 	}
 	digest := sha512.Sum384(message)
-	if !ecdsa.VerifyASN1(ecPub, digest[:], sig.ECDSASig) {
-		return false
-	}
-	return VerifyWOTSSignature(sig.PQCPubKey, message, sig.PQCSig)
+	return ecdsa.VerifyASN1(ecPub, digest[:], sig)
 }

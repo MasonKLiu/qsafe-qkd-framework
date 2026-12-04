@@ -29,9 +29,12 @@ import (
 func main() {
 	demoMode := flag.Bool("demo", false, "Run end-to-end automated architecture demonstration and exit")
 	runMode := flag.String("mode", "qkd-enterprise", "Deployment mode: pqc-only (zero-hardware SaaS/enterprise) | qkd-enterprise (full 4-layer QKD)")
+	fipsStrict := flag.Bool("fips-strict", false, "Fail-closed at startup if Go FIPS 140-3 module is not active")
 	policyPath := flag.String("policy", "configs/crypto_policy.json", "Path to hot-reloadable crypto policy JSON")
 	uiAddr := flag.String("ui", "127.0.0.1:8080", "Control plane web dashboard & RESTCONF address")
 	auditLogPath := flag.String("audit-log", "", "Optional append-only NDJSON SIEM audit log file path")
+	siemAnchorURL := flag.String("siem-anchor-url", "", "Optional external WORM/SIEM HTTPS endpoint for hash-root anchoring (Red Line 4)")
+	siemAnchorToken := flag.String("siem-anchor-token", "", "Bearer token for external WORM/SIEM anchor endpoint")
 	vaultAddr := flag.String("vault-addr", "", "Optional HashiCorp Vault Transit HSM URL (e.g. https://vault:8200)")
 	vaultToken := flag.String("vault-token", "", "HashiCorp Vault token (or set VAULT_TOKEN env)")
 	driverMode := flag.String("driver", "simulated", "QKD Layer-1 driver: simulated | etsi-hardware")
@@ -44,6 +47,14 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// 0. Enforce Go FIPS 140-3 runtime gate when --fips-strict is enabled (Red Line 3)
+	if *fipsStrict {
+		if err := cryptoagility.RequireFIPS140(); err != nil {
+			log.Fatalf("FIPS 140-3 fail-closed startup check failed: %v", err)
+		}
+		log.Printf("Go FIPS 140-3 cryptographic module: ACTIVE")
+	}
 
 	// 1. Initialize Enterprise X.509 mTLS PKI
 	pki, err := mtls.NewEnterprisePKI("QSafe-Enterprise")
@@ -67,6 +78,10 @@ func main() {
 		defer auditFile.Close()
 	} else {
 		siem = audit.NewSIEMLogger(nil)
+	}
+	if *siemAnchorURL != "" {
+		anchorSink := audit.NewHTTPWORMAnchorSink(*siemAnchorURL, *siemAnchorToken, true, nil)
+		siem.SetAnchorSink("qsafe-kme-0", anchorSink, 1)
 	}
 
 	var hsmBackend hsm.Provider = hsm.NewSoftLockedHSM()

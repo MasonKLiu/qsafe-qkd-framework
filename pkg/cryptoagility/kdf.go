@@ -196,12 +196,12 @@ func DeriveTripleHybridKey(hashAlg string, salt, kQKD, kPQC, kClassic []byte, co
 }
 
 // PerformClassicECDH executes a classical X25519 or ECDH P-384 key agreement.
+// When Go FIPS 140-3 mode is active, NIST-approved P-384 is automatically enforced.
 func PerformClassicECDH(curveName string) (aliceSecret, bobSecret []byte, err error) {
 	var curve ecdh.Curve
-	switch curveName {
-	case "P-384", "ECDH-P384":
+	if FIPSModuleEnabled() || curveName == "P-384" || curveName == "ECDH-P384" {
 		curve = ecdh.P384()
-	default:
+	} else {
 		curve = ecdh.X25519()
 	}
 
