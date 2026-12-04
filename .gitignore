@@ -1,0 +1,30 @@
+# Binaries & build outputs
+/qsafe-platform
+/qsafe-platform.exe
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.html
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & local TLS certs (never commit private keys)
+*.pem
+*.key
+*.crt
+*.p12
+.env
+.env.*
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

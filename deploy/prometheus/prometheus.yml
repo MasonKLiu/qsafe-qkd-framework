@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "qsafe-platform"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["qsafe-platform:8080"]
+        labels:
+          cluster: "taipei-core-qkd"
+          standard: "etsi-qkd-014"

@@ -1,0 +1,23 @@
+{
+  "version": "2026.12.04-cnsa2",
+  "mode_override": "AUTO",
+  "active_kem": "ML-KEM-768",
+  "backup_kem": "HQC-256-FALLBACK",
+  "active_classic_kex": "X25519",
+  "active_signature": "ML-DSA-65",
+  "backup_signature": "SLH-DSA-SHAKE-256f",
+  "kdf_hash": "SHA3-256",
+  "symmetric_cipher": "AES-256-GCM",
+  "tls_curve_preferences": [
+    "X25519MLKEM768",
+    "SecP384r1MLKEM1024",
+    "SecP256r1MLKEM768"
+  ],
+  "qkd_watermarks": {
+    "high_percent": 80,
+    "low_percent": 30,
+    "crit_percent": 10
+  },
+  "qber_abort_threshold": 0.11,
+  "cnsa2_strict": false
+}

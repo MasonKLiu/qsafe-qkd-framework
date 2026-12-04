@@ -1,0 +1,44 @@
+services:
+  qsafe-platform:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: qsafe-platform
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./configs/crypto_policy.json:/app/configs/crypto_policy.json:ro
+    cap_add:
+      - IPC_LOCK # Enables OS mlock() so KMS key pool pages are never swapped to disk
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: qsafe-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - qsafe-platform
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: qsafe-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=qsafe-admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./deploy/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./deploy/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+    depends_on:
+      - prometheus
+    restart: unless-stopped

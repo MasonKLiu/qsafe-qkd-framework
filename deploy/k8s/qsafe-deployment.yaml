@@ -1,0 +1,167 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: qsafe-system
+  labels:
+    app.kubernetes.io/part-of: qsafe-platform
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qsafe-crypto-policy
+  namespace: qsafe-system
+data:
+  crypto_policy.json: |
+    {
+      "version": "2026.12.04-cnsa2",
+      "mode_override": "AUTO",
+      "active_kem": "ML-KEM-768",
+      "backup_kem": "HQC-256-FALLBACK",
+      "active_classic_kex": "X25519",
+      "active_signature": "ML-DSA-65",
+      "backup_signature": "SLH-DSA-SHAKE-256f",
+      "kdf_hash": "SHA3-256",
+      "symmetric_cipher": "AES-256-GCM",
+      "tls_curve_preferences": [
+        "X25519MLKEM768",
+        "SecP384r1MLKEM1024",
+        "SecP256r1MLKEM768"
+      ],
+      "qkd_watermarks": {
+        "high_percent": 80,
+        "low_percent": 30,
+        "crit_percent": 10
+      },
+      "qber_abort_threshold": 0.11,
+      "cnsa2_strict": false
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qsafe-control-plane
+  namespace: qsafe-system
+  labels:
+    app: qsafe-control-plane
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: qsafe-control-plane
+  template:
+    metadata:
+      labels:
+        app: qsafe-control-plane
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: qsafe
+          image: ghcr.io/your-org/qsafe-platform:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--ui=0.0.0.0:8080"
+            - "--policy=/etc/qsafe/crypto_policy.json"
+            - "--driver=simulated"
+            # For real physical QKD hardware, switch to:
+            # - "--driver=etsi-hardware"
+            # - "--hw-endpoint=https://qkd-appliance.qsafe-system.svc:8443"
+            # - "--hw-peer-sae=SAE-SLAVE-APP"
+            # - "--hw-ca=/etc/qsafe/certs/ca.pem"
+            # - "--hw-cert=/etc/qsafe/certs/client.pem"
+            # - "--hw-key=/etc/qsafe/certs/client.key"
+          ports:
+            - name: http-ui
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop: ["ALL"]
+              add: ["IPC_LOCK"] # Required for mlock() pinned KMS memory
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /api/overview
+              port: http-ui
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/overview
+              port: http-ui
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          volumeMounts:
+            - name: policy
+              mountPath: /etc/qsafe
+              readOnly: true
+      volumes:
+        - name: policy
+          configMap:
+            name: qsafe-crypto-policy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qsafe-control-plane
+  namespace: qsafe-system
+spec:
+  selector:
+    app: qsafe-control-plane
+  ports:
+    - name: http-ui
+      port: 8080
+      targetPort: http-ui
+  type: ClusterIP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: qsafe-control-plane-hpa
+  namespace: qsafe-system
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: qsafe-control-plane
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: qsafe-zero-trust-ingress
+  namespace: qsafe-system
+spec:
+  podSelector:
+    matchLabels:
+      app: qsafe-control-plane
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              qsafe-authorized-sae: "true"
+      ports:
+        - protocol: TCP
+          port: 8080
