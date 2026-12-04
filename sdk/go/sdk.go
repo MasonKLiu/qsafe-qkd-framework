@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"qsafe/pkg/cryptoagility"
@@ -18,16 +19,57 @@ import (
 	"qsafe/pkg/qkd014"
 )
 
+type cachedSessionKey struct {
+	keyBuf    *memsec.LockedBuffer
+	keyID     string
+	qkdOK     bool
+	expiresAt time.Time
+	uses      int
+}
+
 // QuantumSafeDialer provides transparent Quantum-Safe HTTP/gRPC transport for
 // enterprise microservices. It completely hides ETSI GS QKD 014 enc_keys/dec_keys,
-// Hybrid TLS 1.3 (X25519MLKEM768), Triple-Hybrid KDF binding, and automatic
-// DEGRADED_QKD failover from application business logic.
+// Hybrid TLS 1.3 (X25519MLKEM768), Triple-Hybrid KDF binding, automatic DEGRADED_QKD
+// failover, and optional high-throughput Session Key caching & rotation.
 type QuantumSafeDialer struct {
-	kmeClient   *qkd014.Client
-	peerSAEID   string
-	agility     *cryptoagility.Engine
-	httpClient  *http.Client
-	maxRetries  int
+	kmeClient    *qkd014.Client
+	peerSAEID    string
+	agility      *cryptoagility.Engine
+	httpClient   *http.Client
+	maxRetries   int
+
+	cacheMu      sync.Mutex
+	cacheEnabled bool
+	cacheTTL     time.Duration
+	cacheMaxUses int
+	cached       *cachedSessionKey
+}
+
+// EnableSessionCaching activates high-throughput QKD/PQC session key caching in
+// OS-locked RAM with automatic TTL and request-count rotation, eliminating per-request
+// KME RTT overhead for high-QPS enterprise microservices.
+func (d *QuantumSafeDialer) EnableSessionCaching(ttl time.Duration, maxRequests int) {
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if maxRequests <= 0 {
+		maxRequests = 10000
+	}
+	d.cacheEnabled = true
+	d.cacheTTL = ttl
+	d.cacheMaxUses = maxRequests
+}
+
+// Close zeroizes any cached session key held in OS-locked RAM.
+func (d *QuantumSafeDialer) Close() {
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	if d.cached != nil && d.cached.keyBuf != nil {
+		d.cached.keyBuf.Destroy()
+		d.cached = nil
+	}
 }
 
 // NewQuantumSafeDialer creates a transparent Quantum-Safe client dialer.
@@ -66,23 +108,31 @@ func (d *QuantumSafeDialer) DoQuantumSafe(ctx context.Context, req *http.Request
 	var qkdKeyID string
 	var qkdOK bool
 
-	// Step 1: Attempt to fetch a fresh 256-bit QKD key from local Master KME.
+	// Step 1: Resolve a QKD key — either from OS-locked Session Cache (high-QPS mode)
+	// or by fetching a fresh 256-bit QKD key from the local Master KME.
 	if d.kmeClient != nil {
-		for attempt := 0; attempt <= d.maxRetries; attempt++ {
-			keys, err := d.kmeClient.GetEncKeys(ctx, d.peerSAEID, 1, 256)
-			if err == nil && len(keys) > 0 {
-				raw, decErr := qkd014.DecodeKeyMaterial(keys[0].KeyBase64)
-				if decErr == nil {
-					qkdKey = raw
-					qkdKeyID = keys[0].KeyID
-					qkdOK = true
-					if d.agility != nil {
-						d.agility.UpdateQKDHealth(true, "sdk_enc_keys_ok")
+		if cachedKey, cachedID, hit := d.tryCachedQKDKey(); hit {
+			qkdKey = cachedKey
+			qkdKeyID = cachedID
+			qkdOK = true
+		} else {
+			for attempt := 0; attempt <= d.maxRetries; attempt++ {
+				keys, err := d.kmeClient.GetEncKeys(ctx, d.peerSAEID, 1, 256)
+				if err == nil && len(keys) > 0 {
+					raw, decErr := qkd014.DecodeKeyMaterial(keys[0].KeyBase64)
+					if decErr == nil {
+						qkdKey = raw
+						qkdKeyID = keys[0].KeyID
+						qkdOK = true
+						d.storeCachedQKDKey(raw, qkdKeyID)
+						if d.agility != nil {
+							d.agility.UpdateQKDHealth(true, "sdk_enc_keys_ok")
+						}
+						break
 					}
-					break
 				}
+				time.Sleep(15 * time.Millisecond)
 			}
-			time.Sleep(15 * time.Millisecond)
 		}
 	}
 	if !qkdOK && d.agility != nil {
@@ -134,6 +184,43 @@ func (d *QuantumSafeDialer) DoQuantumSafe(ctx context.Context, req *http.Request
 		AgilityState: state,
 		SessionKey:   sessionKey,
 	}, nil
+}
+
+func (d *QuantumSafeDialer) tryCachedQKDKey() ([]byte, string, bool) {
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	if !d.cacheEnabled || d.cached == nil || d.cached.keyBuf == nil {
+		return nil, "", false
+	}
+	if time.Now().After(d.cached.expiresAt) || d.cached.uses >= d.cacheMaxUses {
+		d.cached.keyBuf.Destroy()
+		d.cached = nil
+		return nil, "", false
+	}
+	cp, ok := d.cached.keyBuf.BytesCopy()
+	if !ok {
+		return nil, "", false
+	}
+	d.cached.uses++
+	return cp, d.cached.keyID, true
+}
+
+func (d *QuantumSafeDialer) storeCachedQKDKey(raw []byte, keyID string) {
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	if !d.cacheEnabled || len(raw) == 0 {
+		return
+	}
+	if d.cached != nil && d.cached.keyBuf != nil {
+		d.cached.keyBuf.Destroy()
+	}
+	d.cached = &cachedSessionKey{
+		keyBuf:    memsec.NewLockedBuffer(raw),
+		keyID:     keyID,
+		qkdOK:     true,
+		expiresAt: time.Now().Add(d.cacheTTL),
+		uses:      1,
+	}
 }
 
 // QuantumEnvelope represents a database TDE / Data-at-Rest encrypted record using

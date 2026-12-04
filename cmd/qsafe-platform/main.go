@@ -13,7 +13,9 @@ import (
 	"os/signal"
 	"syscall"
 
+	"qsafe/pkg/audit"
 	"qsafe/pkg/cryptoagility"
+	"qsafe/pkg/hsm"
 	"qsafe/pkg/kms"
 	"qsafe/pkg/memsec"
 	"qsafe/pkg/mtls"
@@ -26,8 +28,12 @@ import (
 
 func main() {
 	demoMode := flag.Bool("demo", false, "Run end-to-end automated architecture demonstration and exit")
+	runMode := flag.String("mode", "qkd-enterprise", "Deployment mode: pqc-only (zero-hardware SaaS/enterprise) | qkd-enterprise (full 4-layer QKD)")
 	policyPath := flag.String("policy", "configs/crypto_policy.json", "Path to hot-reloadable crypto policy JSON")
-	uiAddr := flag.String("ui", "127.0.0.1:8080", "Control plane web dashboard address")
+	uiAddr := flag.String("ui", "127.0.0.1:8080", "Control plane web dashboard & RESTCONF address")
+	auditLogPath := flag.String("audit-log", "", "Optional append-only NDJSON SIEM audit log file path")
+	vaultAddr := flag.String("vault-addr", "", "Optional HashiCorp Vault Transit HSM URL (e.g. https://vault:8200)")
+	vaultToken := flag.String("vault-token", "", "HashiCorp Vault token (or set VAULT_TOKEN env)")
 	driverMode := flag.String("driver", "simulated", "QKD Layer-1 driver: simulated | etsi-hardware")
 	hwEndpoint := flag.String("hw-endpoint", "", "Real QKD hardware ETSI 014/004 mTLS URL (when --driver=etsi-hardware)")
 	hwPeerSAE := flag.String("hw-peer-sae", "SAE-SLAVE-APP", "Peer SAE ID on physical QKD appliance")
@@ -50,10 +56,41 @@ func main() {
 	masterSAECert, _, _, _ := pki.IssueLeafCert("SAE-MASTER-APP", []string{"localhost"}, loopbackIPs, false)
 	slaveSAECert, _, _, _ := pki.IssueLeafCert("SAE-SLAVE-APP", []string{"localhost"}, loopbackIPs, true)
 
-	// 2. Initialize Crypto-Agility Engine (with policy hot-reload)
+	// 2. Initialize Immutable Hash-Chained SIEM Audit Logger & HSM Backend
+	var siem *audit.SIEMLogger
+	if *auditLogPath != "" {
+		var auditFile *os.File
+		siem, auditFile, err = audit.NewFileSIEMLogger(*auditLogPath)
+		if err != nil {
+			log.Fatalf("SIEM audit log init failed: %v", err)
+		}
+		defer auditFile.Close()
+	} else {
+		siem = audit.NewSIEMLogger(nil)
+	}
+
+	var hsmBackend hsm.Provider = hsm.NewSoftLockedHSM()
+	if *vaultAddr != "" {
+		tok := *vaultToken
+		if tok == "" {
+			tok = os.Getenv("VAULT_TOKEN")
+		}
+		vHSM, vErr := hsm.NewVaultTransitHSM(hsm.VaultTransitConfig{Address: *vaultAddr, Token: tok})
+		if vErr != nil {
+			log.Fatalf("Vault Transit HSM init failed: %v", vErr)
+		}
+		hsmBackend = vHSM
+	}
+	defer hsmBackend.Close()
+	siem.Record("boot", "HSM", "INFO", "qsafe-platform", "init", "OK", map[string]any{"backend": hsmBackend.Name(), "mode": *runMode})
+
+	// 2b. Initialize Crypto-Agility Engine (with policy hot-reload)
 	agility, err := cryptoagility.NewEngine(*policyPath)
 	if err != nil {
 		log.Fatalf("Crypto-Agility init failed: %v", err)
+	}
+	if *runMode == "pqc-only" {
+		agility.UpdateQKDHealth(false, "pqc_only_zero_hardware_mode")
 	}
 
 	// 3. Layer 1: QKD Optical Link Driver (Simulated Physics OR Real ETSI Hardware Appliance)
@@ -101,20 +138,35 @@ func main() {
 	defer aliceKME.Stop()
 	defer bobKME.Stop()
 
-	// 5. Layer 4: Start ETSI GS QKD 014 mTLS (X25519MLKEM768) Servers
-	aliceLn, err := tls.Listen("tcp", "127.0.0.1:0", protocol.HybridTLSServerConfig(aliceKMECert, pki.CAPool, true))
+	// 5. Layer 4: Start ETSI GS QKD 014 mTLS (X25519MLKEM768) Servers with CRL, RBAC & SIEM
+	crl := mtls.NewRevocationList()
+	rbac := qkd014.NewRBACGuard(200, 100)
+	rbac.AssignRole("SAE-MASTER-APP", qkd014.RolePrioritySAE, 500, 200)
+	rbac.AssignRole("SAE-SLAVE-APP", qkd014.RolePrioritySAE, 500, 200)
+
+	aliceSrv := qkd014.NewServer(aliceKME, agility)
+	aliceSrv.SetCRL(crl)
+	aliceSrv.SetRBAC(rbac)
+	aliceSrv.SetSIEM(siem)
+
+	bobSrv := qkd014.NewServer(bobKME, agility)
+	bobSrv.SetCRL(crl)
+	bobSrv.SetRBAC(rbac)
+	bobSrv.SetSIEM(siem)
+
+	aliceLn, err := tls.Listen("tcp", "127.0.0.1:0", protocol.HybridTLSServerConfigWithCRL(aliceKMECert, pki.CAPool, crl))
 	if err != nil {
 		log.Fatalf("Alice KME listen failed: %v", err)
 	}
 	defer aliceLn.Close()
-	go func() { _ = http.Serve(aliceLn, qkd014.NewServer(aliceKME, agility)) }()
+	go func() { _ = http.Serve(aliceLn, aliceSrv) }()
 
-	bobLn, err := tls.Listen("tcp", "127.0.0.1:0", protocol.HybridTLSServerConfig(bobKMECert, pki.CAPool, true))
+	bobLn, err := tls.Listen("tcp", "127.0.0.1:0", protocol.HybridTLSServerConfigWithCRL(bobKMECert, pki.CAPool, crl))
 	if err != nil {
 		log.Fatalf("Bob KME listen failed: %v", err)
 	}
 	defer bobLn.Close()
-	go func() { _ = http.Serve(bobLn, qkd014.NewServer(bobKME, agility)) }()
+	go func() { _ = http.Serve(bobLn, bobSrv) }()
 
 	// 6. Layer 2: ETSI GS QKD 015 SDN Control Plane
 	sdnCtrl := sdn.NewDefaultBackboneTopology()
@@ -128,8 +180,10 @@ func main() {
 		return
 	}
 
-	// Interactive Control Plane & Live Dashboard Server
+	// Interactive Control Plane, ETSI 015 RESTCONF, Metrics & Live Dashboard Server
 	mux := http.NewServeMux()
+	mux.Handle("/restconf/", sdn.NewRESTCONFHandler(sdnCtrl))
+	mux.Handle("/metrics", aliceSrv)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(dashboardHTML))

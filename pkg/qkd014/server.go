@@ -1,6 +1,8 @@
 package qkd014
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +11,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"qsafe/pkg/audit"
 	"qsafe/pkg/cryptoagility"
 	"qsafe/pkg/kms"
+	"qsafe/pkg/memsec"
 	"qsafe/pkg/mtls"
 )
 
@@ -40,24 +44,33 @@ type ErrorResponse struct {
 	Message string `json:"message"`
 }
 
-// Server exposes the standard ETSI GS QKD 014 RESTful API plus Prometheus /metrics.
+// Server exposes the standard ETSI GS QKD 014 RESTful API plus Prometheus /metrics,
+// hardened with ScrubbedBufferPool (Gap 5), RBAC, W3C TraceID, and SIEM Audit (Gap 6).
 type Server struct {
 	kme     *kms.KME
 	agility *cryptoagility.Engine
 	crl     *mtls.RevocationList
+	rbac    *RBACGuard
+	siem    *audit.SIEMLogger
+	bufPool *memsec.ScrubbedBufferPool
 	mux     *http.ServeMux
 }
 
 // SetCRL attaches an air-gapped certificate revocation list for defense-in-depth HTTP 403 checks.
-func (s *Server) SetCRL(crl *mtls.RevocationList) {
-	s.crl = crl
-}
+func (s *Server) SetCRL(crl *mtls.RevocationList) { s.crl = crl }
+
+// SetRBAC attaches enterprise role-based access control and per-tenant token-bucket limiting.
+func (s *Server) SetRBAC(rbac *RBACGuard) { s.rbac = rbac }
+
+// SetSIEM attaches an immutable hash-chained SIEM audit logger.
+func (s *Server) SetSIEM(siem *audit.SIEMLogger) { s.siem = siem }
 
 // NewServer constructs an ETSI GS QKD 014 HTTP handler backed by a KME.
 func NewServer(kme *kms.KME, agility *cryptoagility.Engine) *Server {
 	s := &Server{
 		kme:     kme,
 		agility: agility,
+		bufPool: memsec.NewScrubbedBufferPool(4096),
 		mux:     http.NewServeMux(),
 	}
 	s.mux.HandleFunc("/api/v1/keys/", s.handleKeys)
@@ -89,17 +102,51 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Propagate or generate W3C OpenTelemetry-compatible Trace ID
+	traceID := r.Header.Get("X-Trace-ID")
+	if traceID == "" {
+		traceID = r.Header.Get("traceparent")
+	}
+	if traceID == "" {
+		var tb [8]byte
+		_, _ = rand.Read(tb[:])
+		traceID = "qsafe-" + hex.EncodeToString(tb[:])
+	}
+	w.Header().Set("X-Trace-ID", traceID)
+
 	callerSAE := r.Header.Get("X-Caller-SAE-ID")
 	// Verify mTLS client certificate identity & defense-in-depth CRL check.
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		leaf := r.TLS.PeerCertificates[0]
 		if s.crl != nil && s.crl.IsRevoked(leaf) {
+			if s.siem != nil {
+				s.siem.Record(traceID, "MTLS", "CRITICAL", leaf.Subject.CommonName, action, "DENIED_REVOKED_CERT", nil)
+			}
 			writeJSONError(w, http.StatusForbidden, "mTLS client certificate has been revoked")
 			return
 		}
 		callerSAE = leaf.Subject.CommonName
 		w.Header().Set("X-Authenticated-SAE", callerSAE)
 		w.Header().Set("X-TLS-KeyExchange", r.TLS.CurveID.String())
+	}
+
+	// Enforce Enterprise RBAC & per-tenant rate limiting (Gap 6)
+	if s.rbac != nil && callerSAE != "" {
+		allowed, limited := s.rbac.Authorize(callerSAE, action)
+		if !allowed {
+			if limited {
+				if s.siem != nil {
+					s.siem.Record(traceID, "RBAC", "WARN", callerSAE, action, "RATE_LIMITED_429", nil)
+				}
+				writeJSONError(w, http.StatusTooManyRequests, "RBAC tenant rate limit exceeded")
+				return
+			}
+			if s.siem != nil {
+				s.siem.Record(traceID, "RBAC", "WARN", callerSAE, action, "FORBIDDEN_403", nil)
+			}
+			writeJSONError(w, http.StatusForbidden, "RBAC policy denies action "+action)
+			return
+		}
 	}
 
 	switch action {
@@ -158,7 +205,10 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, KeyContainer{Keys: keys})
+		if s.siem != nil {
+			s.siem.Record(traceID, "KMS", "INFO", callerSAE, "enc_keys", "OK", map[string]any{"peer_sae": peerSAEID, "count": len(keys)})
+		}
+		s.writeScrubbedJSON(w, http.StatusOK, KeyContainer{Keys: keys})
 
 	case "dec_keys":
 		if r.Method != http.MethodPost {
@@ -194,7 +244,10 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, status, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, KeyContainer{Keys: keys})
+		if s.siem != nil {
+			s.siem.Record(traceID, "KMS", "INFO", callerSAE, "dec_keys", "OK", map[string]any{"peer_sae": peerSAEID, "count": len(keys)})
+		}
+		s.writeScrubbedJSON(w, http.StatusOK, KeyContainer{Keys: keys})
 
 	default:
 		writeJSONError(w, http.StatusNotFound, "unknown ETSI QKD 014 action: "+action)
@@ -237,6 +290,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# HELP qkd_crypto_agility_info Active Crypto-Agility state and KEM provider\n")
 	fmt.Fprintf(w, "# TYPE qkd_crypto_agility_info gauge\n")
 	fmt.Fprintf(w, "qkd_crypto_agility_info{kme=%q,state=%q,kem=%q} 1\n", st.SourceKMEID, agilityState, activeKEM)
+}
+
+func (s *Server) writeScrubbedJSON(w http.ResponseWriter, status int, v any) {
+	buf := s.bufPool.Get()
+	defer s.bufPool.Put(buf)
+	_ = json.NewEncoder(buf).Encode(v)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
